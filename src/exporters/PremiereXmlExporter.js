@@ -20,6 +20,7 @@ import { escapeAttr, escapeText } from '../interchange/utils/XmlEscaper.js';
 import XmlValidator         from '../interchange/utils/XmlValidator.js';
 import XmlNamespaceManager  from '../interchange/utils/XmlNamespaceManager.js';
 import TimeCode             from '../interchange/utils/TimeCode.js';
+import { detectEmbeddedAudio } from './shared/EmbeddedAudioDetector.js';
 
 class PremiereXmlExporter extends Exporter {
   /**
@@ -49,18 +50,25 @@ class PremiereXmlExporter extends Exporter {
   async export(outputPath) {
     const dest = this.resolveOutputPath(outputPath, '.xml');
     await fs.mkdir(path.dirname(dest), { recursive: true });
-    const xml = this.toString();
+
+    // Probe video assets for embedded audio (e.g. a camera-recorded MP4) so
+    // clips with no explicit AudioClip still bring their source audio along.
+    const itr = this._converter.convert(this.project);
+    await detectEmbeddedAudio(itr);
+
+    const xml = this.toString(itr);
     await fs.writeFile(dest, xml, 'utf8');
     return dest;
   }
 
   /**
    * Generate and return the XMEML XML string without writing to disk.
+   * Embedded-audio detection (ffprobe) only runs via export() — pass a
+   * pre-converted `itr` (e.g. from export()) to include it here too.
+   * @param {import('../interchange/IntermediateTimeline.js').default} [itr]
    * @returns {string}
    */
-  toString() {
-    const itr = this._converter.convert(this.project);
-
+  toString(itr = this._converter.convert(this.project)) {
     if (this.validateInput) {
       const result = this._itrValidator.validateTimeline(itr);
       if (!result.valid) {
@@ -134,16 +142,13 @@ class PremiereXmlExporter extends Exporter {
         b.close(); // samplecharacteristics
       b.close(); // format
 
-      // Deduplicated file pool: uid → assetId (used to detect first-use).
-      const emittedFiles = new Map();
-
       const videoTracks = itr.getVideoTracks();
       if (videoTracks.length === 0) {
         // Premiere requires at least one <track> element.
         b.open('track'); b.close();
       } else {
         for (const track of videoTracks) {
-          this._emitVideoTrack(b, track, itr, emittedFiles);
+          this._emitVideoTrack(b, track, itr);
         }
       }
 
@@ -154,13 +159,13 @@ class PremiereXmlExporter extends Exporter {
     b.close(); // video
   }
 
-  _emitVideoTrack(b, track, itr, emittedFiles) {
+  _emitVideoTrack(b, track, itr) {
     b.open('track');
       const clips = track.getSortedClips();
       for (let i = 0; i < clips.length; i++) {
         const clip  = clips[i];
         const asset = itr.getAsset(clip.assetId);
-        this._emitClipItem(b, clip, asset, itr, i + 1, 'video', emittedFiles);
+        this._emitClipItem(b, clip, asset, itr, i + 1, 'video');
         // Transitions are siblings of <clipitem> in the track, not children.
         // A transition stored on clip[i] represents the cut boundary between
         // clip[i-1] and clip[i] — skip the first clip, which has no predecessor.
@@ -223,13 +228,12 @@ class PremiereXmlExporter extends Exporter {
   }
 
   _emitAudioTrack(b, track, itr) {
-    const emittedFiles = new Map();
     b.open('track');
       const clips = track.getSortedClips();
       for (let i = 0; i < clips.length; i++) {
         const clip  = clips[i];
         const asset = itr.getAsset(clip.assetId);
-        this._emitClipItem(b, clip, asset, itr, i + 1, 'audio', emittedFiles);
+        this._emitClipItem(b, clip, asset, itr, i + 1, 'audio');
       }
       b.leaf('enabled',     {}, 'TRUE');
       b.leaf('locked',      {}, track.locked ? 'TRUE' : 'FALSE');
@@ -238,12 +242,11 @@ class PremiereXmlExporter extends Exporter {
   }
 
   _emitEmbeddedAudioTrack(b, clips, itr) {
-    const emittedFiles = new Map();
     b.open('track');
       for (let i = 0; i < clips.length; i++) {
         const clip  = clips[i];
         const asset = itr.getAsset(clip.assetId);
-        this._emitClipItem(b, clip, asset, itr, i + 1, 'audio', emittedFiles);
+        this._emitClipItem(b, clip, asset, itr, i + 1, 'audio');
       }
       b.leaf('enabled',     {}, 'TRUE');
       b.leaf('locked',      {}, 'FALSE');
@@ -293,7 +296,7 @@ class PremiereXmlExporter extends Exporter {
 
   // ─── <clipitem> element ────────────────────────────────────────────────────────
 
-  _emitClipItem(b, clip, asset, itr, editOrder, mediaType, emittedFiles) {
+  _emitClipItem(b, clip, asset, itr, editOrder, mediaType) {
     const fps        = itr.fps;
     const startFrame = this._secToFrames(clip.timelineStart, fps);
     const endFrame   = this._secToFrames(clip.timelineEnd,   fps);
@@ -309,14 +312,11 @@ class PremiereXmlExporter extends Exporter {
       b.leaf('in',      {}, String(inFrame));
       b.leaf('out',     {}, String(outFrame));
 
-      // File reference — emit full <file> on first use, id-only reference thereafter.
+      // Always emit the full <file> definition (not just an id-only reference
+      // on repeat use) — real-world Premiere Pro import can fail to resolve
+      // the id-only shorthand, leaving the clip offline/nested with no audio.
       if (asset) {
-        if (emittedFiles.has(asset.uid)) {
-          b.open('file', { id: escapeAttr(asset.id) }); b.close();
-        } else {
-          emittedFiles.set(asset.uid, asset.id);
-          this._emitFile(b, asset, fps);
-        }
+        this._emitFile(b, asset, fps);
       }
 
       this._emitRate(b, fps);

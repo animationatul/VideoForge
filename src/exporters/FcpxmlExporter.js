@@ -22,6 +22,7 @@ import { escapeAttr, escapeText } from '../interchange/utils/XmlEscaper.js';
 import XmlValidator         from '../interchange/utils/XmlValidator.js';
 import XmlNamespaceManager  from '../interchange/utils/XmlNamespaceManager.js';
 import TimeCode             from '../interchange/utils/TimeCode.js';
+import { detectEmbeddedAudio } from './shared/EmbeddedAudioDetector.js';
 
 class FcpxmlExporter extends Exporter {
   /**
@@ -55,18 +56,25 @@ class FcpxmlExporter extends Exporter {
   async export(outputPath) {
     const dest = this.resolveOutputPath(outputPath, '.fcpxml');
     await fs.mkdir(path.dirname(dest), { recursive: true });
-    const xml = this.toString();
+
+    // Probe video assets for embedded audio (e.g. a camera-recorded MP4) so
+    // clips with no explicit AudioClip still bring their source audio along.
+    const itr = this._converter.convert(this.project);
+    await detectEmbeddedAudio(itr);
+
+    const xml = this.toString(itr);
     await fs.writeFile(dest, xml, 'utf8');
     return dest;
   }
 
   /**
    * Generate and return the FCPXML string without writing to disk.
+   * Embedded-audio detection (ffprobe) only runs via export() — pass a
+   * pre-converted `itr` (e.g. from export()) to include it here too.
+   * @param {import('../interchange/IntermediateTimeline.js').default} [itr]
    * @returns {string}
    */
-  toString() {
-    const itr = this._converter.convert(this.project);
-
+  toString(itr = this._converter.convert(this.project)) {
     if (this.validateInput) {
       const result = this._itrValidator.validateTimeline(itr);
       if (!result.valid) {
