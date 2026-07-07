@@ -243,7 +243,7 @@ class FilterGraphBuilder {
 
   _findEffect(clip, type) {
     if (!Array.isArray(clip.effects)) return null;
-    return clip.effects.find(e => e.type === type && e.enabled !== false) ?? null;
+    return clip.effects.find(e => (e.type === type || e.videoForgeType === type) && e.enabled !== false) ?? null;
   }
 }
 

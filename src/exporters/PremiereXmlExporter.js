@@ -161,6 +161,14 @@ class PremiereXmlExporter extends Exporter {
         const clip  = clips[i];
         const asset = itr.getAsset(clip.assetId);
         this._emitClipItem(b, clip, asset, itr, i + 1, 'video', emittedFiles);
+        // Transitions are siblings of <clipitem> in the track, not children.
+        // A transition stored on clip[i] represents the cut boundary between
+        // clip[i-1] and clip[i] — skip the first clip, which has no predecessor.
+        if (i > 0) {
+          for (const trans of (clip.transitions ?? [])) {
+            this._emitTransitionItem(b, trans, clip, itr);
+          }
+        }
       }
       b.leaf('enabled', {}, 'TRUE');
       b.leaf('locked',  {}, track.locked ? 'TRUE' : 'FALSE');
@@ -293,7 +301,7 @@ class PremiereXmlExporter extends Exporter {
     const outFrame   = this._secToFrames(clip.sourceEnd,     fps);
 
     b.open('clipitem', { id: escapeAttr(`${clip.id}_${mediaType}`) });
-      b.leaf('masterclipid', {}, escapeText(clip.id));
+      b.leaf('masterclipid', {}, escapeText(asset?.id ?? clip.id));
       b.leaf('name',    {}, escapeText(clip.name || (asset?.name ?? clip.id)));
       b.leaf('enabled', {}, 'TRUE');
       b.leaf('start',   {}, String(startFrame));
@@ -392,16 +400,20 @@ class PremiereXmlExporter extends Exporter {
         b.close(); // filter
       }
 
-      // User-defined effect filters (fade effects handled by _emitOpacityWithFades above)
-      for (const effect of (clip.effects ?? [])) {
-        if (effect.type !== 'fadeIn' && effect.type !== 'fadeOut') {
-          this._emitEffectFilter(b, effect);
-        }
+      // ChromaKey filter (video only)
+      if (mediaType === 'video' && this._hasChromaKey(clip)) {
+        this._emitChromaKeyFilter(b, clip);
       }
 
-      // Transitions
-      for (const trans of (clip.transitions ?? [])) {
-        this._emitTransitionItem(b, trans, clip, itr);
+      // User-defined effect filters — skip types with dedicated emitters above
+      for (const effect of (clip.effects ?? [])) {
+        const vfType = effect.videoForgeType;
+        if (effect.type !== 'fadeIn' && effect.type !== 'fadeOut'
+            && effect.type !== 'crop' && effect.type !== 'chromaKey'
+            && vfType !== 'fadeIn' && vfType !== 'fadeOut'
+            && vfType !== 'crop' && vfType !== 'chromaKey') {
+          this._emitEffectFilter(b, effect);
+        }
       }
 
       // Motion (position / scale / rotation)
@@ -445,8 +457,8 @@ class PremiereXmlExporter extends Exporter {
    * @param {number} fps
    */
   _emitOpacityWithFades(b, clip, totalFrames, fps) {
-    const fadeIn  = (clip.effects ?? []).find((e) => e.type === 'fadeIn');
-    const fadeOut = (clip.effects ?? []).find((e) => e.type === 'fadeOut');
+    const fadeIn  = (clip.effects ?? []).find((e) => e.type === 'fadeIn'  || e.videoForgeType === 'fadeIn');
+    const fadeOut = (clip.effects ?? []).find((e) => e.type === 'fadeOut' || e.videoForgeType === 'fadeOut');
     const baseOpacity = (clip.opacity ?? 1) * 100;
 
     if (!fadeIn && !fadeOut && clip.opacity === 1) return;
@@ -612,11 +624,54 @@ class PremiereXmlExporter extends Exporter {
     }
   }
 
+  // ─── ChromaKey filter ─────────────────────────────────────────────────────────
+
+  _hasChromaKey(clip) {
+    return (clip.effects ?? []).some((e) => e.type === 'chromaKey');
+  }
+
+  /**
+   * Emit Premiere Pro's Ultra Key effect for chroma keying.
+   * Maps VideoForge ChromaKeyEffect params to Premiere's ultrakey effect IDs.
+   */
+  _emitChromaKeyFilter(b, clip) {
+    const fx = (clip.effects ?? []).find((e) => e.type === 'chromaKey');
+    if (!fx) return;
+
+    const color      = fx.getParam('color',      '#00FF00');
+    const similarity = fx.getParam('similarity', 0.10);
+    const blend      = fx.getParam('blend',      0.10);
+
+    b.open('filter');
+      b.open('effect');
+        b.leaf('name',       {}, 'Ultra Key');
+        b.leaf('effectid',   {}, 'ultrakey');
+        b.leaf('effecttype', {}, 'video');
+        b.leaf('mediatype',  {}, 'video');
+        b.open('parameter');
+          b.leaf('parameterid', {}, 'keyColor');
+          b.leaf('name',  {}, 'Key Color');
+          b.leaf('value', {}, escapeText(color));
+        b.close();
+        b.open('parameter');
+          b.leaf('parameterid', {}, 'matteTransparency');
+          b.leaf('name',  {}, 'Transparency');
+          b.leaf('value', {}, String(Math.round(similarity * 100)));
+        b.close();
+        b.open('parameter');
+          b.leaf('parameterid', {}, 'matteSoften');
+          b.leaf('name',  {}, 'Soften');
+          b.leaf('value', {}, String(Math.round(blend * 100)));
+        b.close();
+      b.close();
+    b.close(); // filter
+  }
+
   // ─── Generic effect filter ────────────────────────────────────────────────────
 
   _emitEffectFilter(b, effect) {
-    const effectId    = effect.type || effect.videoForgeType || 'customEffect';
     const effectLabel = effect.type || effect.videoForgeType || 'Effect';
+    const effectId    = _premiereEffectId(effect.type) ?? (effect.type || effect.videoForgeType || 'customEffect');
 
     b.open('filter');
       b.open('effect');
@@ -645,7 +700,9 @@ class PremiereXmlExporter extends Exporter {
   _emitTransitionItem(b, trans, clip, itr) {
     const fps       = itr.fps;
     const durFrames = this._secToFrames(trans.duration, fps);
-    const cutFrame  = this._secToFrames(clip.timelineEnd, fps);
+    // `clip` is the incoming clip — the cut boundary is its timeline start.
+    const cutFrame  = this._secToFrames(clip.timelineStart, fps);
+    if (!isFinite(cutFrame)) return;
 
     b.open('transitionitem');
       b.leaf('rate',      {}, String(fps));
@@ -1063,6 +1120,10 @@ function _transitionLabel(type) {
     dissolveIn:    'Fade In',
     dissolveOut:   'Fade Out',
     wipe:          'Wipe',
+    wipeLeft:      'Wipe',
+    wipeRight:     'Wipe',
+    wipeUp:        'Wipe',
+    wipeDown:      'Wipe',
     push:          'Push',
     slide:         'Slide',
     zoom:          'Zoom',
@@ -1079,6 +1140,10 @@ function _transitionEffectId(type) {
     dissolveIn:    'Additive Dissolve',
     dissolveOut:   'Additive Dissolve',
     wipe:          'Wipe',
+    wipeLeft:      'Wipe',
+    wipeRight:     'Wipe',
+    wipeUp:        'Wipe',
+    wipeDown:      'Wipe',
     push:          'Push',
     slide:         'Slide',
     zoom:          'Zoom',
@@ -1087,6 +1152,18 @@ function _transitionEffectId(type) {
     dipToColor:    'Dip to Color',
   };
   return map[type] ?? 'Cross Dissolve';
+}
+
+function _premiereEffectId(type) {
+  const map = {
+    blur:            'gaussianblur',
+    gaussianBlur:    'gaussianblur',
+    colorCorrection: 'lumetricolor',
+    lumetriColor:    'lumetricolor',
+    sharpen:         'sharpen',
+    glow:            'glo_glow',
+  };
+  return map[type] ?? null;
 }
 
 export default PremiereXmlExporter;
